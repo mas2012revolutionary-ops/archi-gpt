@@ -2,10 +2,76 @@ const http = require("http");
 
 const PORT = process.env.PORT || 3000;
 
+function getCommand(data) {
+  if (!data) return "";
+
+  if (data.request) {
+    return (
+      data.request.command ||
+      data.request.original_utterance ||
+      ""
+    ).trim();
+  }
+
+  return (
+    data.command ||
+    data.original_utterance ||
+    ""
+  ).trim();
+}
+
+function makeAnswer(command) {
+  const text = command.toLowerCase();
+
+  if (!text) {
+    return "Привет! Я Арчи. Чем могу помочь?";
+  }
+
+  if (
+    text.includes("привет") ||
+    text.includes("здравствуй") ||
+    text.includes("добрый день")
+  ) {
+    return "Привет! Я Арчи. Рад тебя слышать.";
+  }
+
+  if (
+    text.includes("как дела") ||
+    text.includes("как ты")
+  ) {
+    return "У меня всё хорошо. Я работаю и готов помочь.";
+  }
+
+  if (
+    text.includes("кто ты") ||
+    text.includes("как тебя зовут")
+  ) {
+    return "Я Арчи, голосовой помощник.";
+  }
+
+  if (
+    text.includes("спасибо") ||
+    text.includes("благодарю")
+  ) {
+    return "Пожалуйста!";
+  }
+
+  if (
+    text.includes("пока") ||
+    text.includes("до свидания")
+  ) {
+    return "До свидания! Буду ждать тебя снова.";
+  }
+
+  return "Я услышал: " + command;
+}
+
 const server = http.createServer((req, res) => {
-  // Разрешаем только POST-запросы
   if (req.method !== "POST") {
-    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+    res.writeHead(200, {
+      "Content-Type": "text/plain; charset=utf-8"
+    });
+
     res.end("Арчи работает");
     return;
   }
@@ -19,31 +85,15 @@ const server = http.createServer((req, res) => {
   req.on("end", () => {
     try {
       const data = JSON.parse(body);
-
-      const command =
-        data?.request?.command ||
-        data?.request?.original_utterance ||
-        "";
-
-      let answer = "Привет! Я Арчи. Я пока учусь, но скоро смогу с тобой нормально разговаривать.";
-
-      if (command.toLowerCase().includes("анекдот")) {
-        answer =
-          "Конечно. Почему программист не ходит в лес? Потому что там слишком много багов.";
-      } else if (command.toLowerCase().includes("поговори")) {
-        answer =
-          "С удовольствием. Я Арчи, и теперь мы начинаем знакомиться.";
-      } else if (command.toLowerCase().includes("помоги")) {
-        answer =
-          "Конечно. Рассказывай, что нужно сделать, и попробуем разобраться вместе.";
-      }
+      const command = getCommand(data);
+      const answer = makeAnswer(command);
 
       const response = {
         response: {
           text: answer,
           end_session: false
         },
-        version: data?.version || "1.0"
+        version: data.version || "1.0"
       };
 
       res.writeHead(200, {
@@ -59,7 +109,7 @@ const server = http.createServer((req, res) => {
       res.end(
         JSON.stringify({
           response: {
-            text: "Арчи получил непонятный запрос. Попробуй сказать ещё раз.",
+            text: "Арчи получил некорректный запрос.",
             end_session: false
           },
           version: "1.0"
