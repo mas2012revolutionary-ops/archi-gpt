@@ -6,7 +6,7 @@ const { Pool } = require("pg");
 const PORT = process.env.PORT || 10000;
 const API_KEY = process.env.OPENAI_API_KEY;
 const DATABASE_URL = process.env.DATABASE_URL;
-const MODEL = process.env.OPENAI_MODEL || "gpt-6.2-sol";
+const MODEL = "gpt-6-luna";
 
 const OPENAI_TIMEOUT_MS = 3500;
 const MAX_MEMORY_BYTES = 800;
@@ -169,11 +169,14 @@ ${memory || "Пока нет сохранённых фактов."}
 
     const body = JSON.stringify({
       model: MODEL,
+      reasoning: {
+        effort: "none"
+      },
       instructions,
       input: [
         {
           role: "developer",
-          content: "The response must be valid json with two string fields: reply and memory."
+          content: "Return valid json with two string fields: reply and memory."
         },
         ...history
       ],
