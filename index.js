@@ -1,10 +1,13 @@
+
 const http = require("http");
+const https = require("https");
 
 const PORT = process.env.PORT || 3000;
+const API_KEY = process.env.OPENAI_API_KEY;
+const MODEL = "gpt-6.2-sol";
 
 function getCommand(data) {
   if (!data) return "";
-
   if (data.request) {
     return (
       data.request.command ||
@@ -12,58 +15,80 @@ function getCommand(data) {
       ""
     ).trim();
   }
-
-  return (
-    data.command ||
-    data.original_utterance ||
-    ""
-  ).trim();
+  return (data.command || data.original_utterance || "").trim();
 }
 
-function makeAnswer(command) {
-  const text = command.toLowerCase();
+function askOpenAI(messages) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify({
+      model: MODEL,
+      instructions:
+        "Тебя зовут Арчи. Ты дружелюбный, умный и внимательный голосовой помощник. Общайся на русском языке естественно, тепло и кратко. Пользователя зовут Саша. Не выдумывай факты.",
+      input: messages,
+      max_output_tokens: 300
+    });
 
-  if (!text) {
-    return "Привет! Я Арчи. Чем могу помочь?";
-  }
+    const req = https.request({
+      hostname: "api.openai.com",
+      path: "/v1/responses",
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${API_KEY}`,
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body)
+      }
+    }, (res) => {
+      let result = "";
+      res.on("data", chunk => result += chunk);
+      res.on("end", () => {
+        try {
+          const json = JSON.parse(result);
 
-  if (
-    text.includes("привет") ||
-    text.includes("здравствуй") ||
-    text.includes("добрый день")
-  ) {
-    return "Привет! Я Арчи. Рад тебя слышать.";
-  }
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            reject(new Error(
+              json.error?.message || "Ошибка OpenAI API"
+            ));
+            return;
+          }
 
-  if (
-    text.includes("как дела") ||
-    text.includes("как ты")
-  ) {
-    return "У меня всё хорошо. Я работаю и готов помочь.";
-  }
+          const answer = (json.output || [])
+            .filter(item => item.type === "message")
+            .flatMap(item => item.content || [])
+            .filter(item => item.type === "output_text")
+            .map(item => item.text)
+            .join("\n");
 
-  if (
-    text.includes("кто ты") ||
-    text.includes("как тебя зовут")
-  ) {
-    return "Я Арчи, голосовой помощник.";
-  }
+          resolve(answer || "Не получилось сформировать ответ.");
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
 
-  if (
-    text.includes("спасибо") ||
-    text.includes("благодарю")
-  ) {
-    return "Пожалуйста!";
-  }
+    req.on("error", reject);
+    req.setTimeout(25000, () => {
+      req.destroy(new Error("Превышено время ожидания OpenAI"));
+    });
+    req.write(body);
+    req.end();
+  });
+}
 
-  if (
-    text.includes("пока") ||
-    text.includes("до свидания")
-  ) {
-    return "До свидания! Буду ждать тебя снова.";
-  }
+function sendYandex(res, text, version, history) {
+  res.writeHead(200, {
+    "Content-Type": "application/json; charset=utf-8"
+  });
 
-  return "Я услышал: " + command;
+  res.end(JSON.stringify({
+    response: {
+      text: text,
+      end_session: false
+    },
+    session_state: {
+      history: history
+    },
+    version: version || "1.0"
+  }));
 }
 
 const server = http.createServer((req, res) => {
@@ -71,7 +96,6 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, {
       "Content-Type": "text/plain; charset=utf-8"
     });
-
     res.end("Арчи работает");
     return;
   }
@@ -80,40 +104,58 @@ const server = http.createServer((req, res) => {
 
   req.on("data", chunk => {
     body += chunk;
+    if (body.length > 100000) {
+      req.destroy();
+    }
   });
 
-  req.on("end", () => {
+  req.on("end", async () => {
+    let data;
+
     try {
-      const data = JSON.parse(body);
-      const command = getCommand(data);
-      const answer = makeAnswer(command);
-
-      const response = {
-        response: {
-          text: answer,
-          end_session: false
-        },
-        version: data.version || "1.0"
-      };
-
-      res.writeHead(200, {
-        "Content-Type": "application/json; charset=utf-8"
-      });
-
-      res.end(JSON.stringify(response));
+      data = JSON.parse(body);
     } catch (error) {
-      res.writeHead(400, {
-        "Content-Type": "application/json; charset=utf-8"
-      });
+      sendYandex(res, "Не удалось прочитать запрос.", "1.0", []);
+      return;
+    }
 
-      res.end(
-        JSON.stringify({
-          response: {
-            text: "Арчи получил некорректный запрос.",
-            end_session: false
-          },
-          version: "1.0"
-        })
+    const version = data.version || "1.0";
+    const command = getCommand(data);
+
+    if (!API_KEY) {
+      sendYandex(res, "Арчи пока не подключён к API.", version, []);
+      return;
+    }
+
+    if (!command) {
+      sendYandex(res, "Привет, Саша! Я Арчи. Чем могу помочь?", version, []);
+      return;
+    }
+
+    let history = [];
+
+    if (!data.session?.new) {
+      const saved = data.state?.session?.history;
+      if (Array.isArray(saved)) history = saved;
+    }
+
+    history.push({ role: "user", content: command });
+    history = history.slice(-10);
+
+    try {
+      const answer = await askOpenAI(history);
+
+      history.push({ role: "assistant", content: answer });
+      history = history.slice(-10);
+
+      sendYandex(res, answer, version, history);
+    } catch (error) {
+      console.error("OpenAI error:", error.message);
+      sendYandex(
+        res,
+        "Саша, сейчас у меня не получается связаться с мозгом. Попробуй немного позже.",
+        version,
+        history
       );
     }
   });
