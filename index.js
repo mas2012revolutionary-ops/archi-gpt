@@ -6,8 +6,7 @@ const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.OPENAI_API_KEY;
 const MODEL = "gpt-6.2-sol";
 
-// Яндекс ограничивает пользовательское хранилище 1 КБ.
-// Оставляем запас под JSON-структуру.
+// Максимальный размер долговременной памяти — 800 байт.
 const MAX_MEMORY_BYTES = 800;
 
 function getCommand(data) {
@@ -100,12 +99,23 @@ ${memory || "Пока нет сохранённых фактов."}
     const body = JSON.stringify({
       model: MODEL,
       instructions: instructions,
-      input: messages,
+
+      // Важно: слово JSON присутствует в input.
+      // Это необходимо для режима json_object.
+      input: [
+        {
+          role: "developer",
+          content: "Верни ответ строго в формате JSON."
+        },
+        ...messages
+      ],
+
       text: {
         format: {
           type: "json_object"
         }
       },
+
       max_output_tokens: 450
     });
 
@@ -210,8 +220,7 @@ function sendYandex(
     version: version || "1.0"
   };
 
-  // Постоянную память сохраняем для
-  // авторизованного пользователя Яндекса.
+  // Сохраняем память для авторизованного пользователя.
   if (userAuthorized) {
     response.user_state_update = {
       memory: limitMemory(memory)
@@ -298,7 +307,7 @@ const server = http.createServer((req, res) => {
       return;
     }
 
-    // Загружаем историю только текущей сессии.
+    // Загружаем историю текущей сессии.
     let history = [];
 
     if (!data.session?.new) {
