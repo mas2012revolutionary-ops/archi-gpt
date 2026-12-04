@@ -24,8 +24,7 @@ function limitMemory(value) {
   const chars = Array.from(value.trim());
 
   while (
-    Buffer.byteLength(chars.join(""), "utf8") >
-    MAX_MEMORY_BYTES
+    Buffer.byteLength(chars.join(""), "utf8") > MAX_MEMORY_BYTES
   ) {
     chars.pop();
   }
@@ -68,13 +67,7 @@ function getOutputText(json) {
     .join("\n");
 }
 
-function sendYandex(
-  res,
-  text,
-  version,
-  history = [],
-  memory = ""
-) {
+function sendYandex(res, text, version, history = [], memory = "") {
   if (res.writableEnded) return;
 
   const response = {
@@ -147,10 +140,8 @@ function askOpenAI(history, memory) {
     const instructions = `
 Ты — Арчи, дружелюбный голосовой помощник Саши.
 Общайся естественно, тепло и кратко на русском языке.
-Отвечай на текущий вопрос сразу.
-Не проси Сашу повторять вопрос.
-Если вопрос сложный, дай полезный краткий ответ,
-а не обещание подумать позже.
+Отвечай на текущий вопрос сразу. Не проси Сашу повторять вопрос.
+Если вопрос сложный, дай полезный краткий ответ, а не обещание подумать позже.
 Не выдумывай факты.
 
 ДОЛГОВРЕМЕННАЯ ПАМЯТЬ:
@@ -167,7 +158,7 @@ ${memory || "Пока нет сохранённых фактов."}
 - Не сохраняй пароли, API-ключи и секреты.
 - Максимум 800 байт UTF-8.
 
-Верни только (JSON) с двумя строковыми полями:
+Верни только JSON с двумя строковыми полями:
 {
   "reply": "Краткий ответ Саше",
   "memory": "Обновлённая память"
@@ -179,7 +170,13 @@ ${memory || "Пока нет сохранённых фактов."}
     const body = JSON.stringify({
       model: MODEL,
       instructions,
-      input: history,
+      input: [
+        {
+          role: "developer",
+          content: "The response must be valid json with two string fields: reply and memory."
+        },
+        ...history
+      ],
       text: {
         format: {
           type: "json_object"
@@ -208,10 +205,7 @@ ${memory || "Пока нет сохранённых фактов."}
         try {
           const json = JSON.parse(result);
 
-          if (
-            apiRes.statusCode < 200 ||
-            apiRes.statusCode >= 300
-          ) {
+          if (apiRes.statusCode < 200 || apiRes.statusCode >= 300) {
             reject(new Error(
               json.error?.message ||
               `OpenAI API вернул HTTP ${apiRes.statusCode}`
@@ -230,8 +224,7 @@ ${memory || "Пока нет сохранённых фактов."}
 
           resolve({
             reply:
-              typeof parsed.reply === "string" &&
-              parsed.reply.trim()
+              typeof parsed.reply === "string" && parsed.reply.trim()
                 ? parsed.reply.trim()
                 : "Саша, не удалось сформировать ответ.",
 
@@ -240,7 +233,6 @@ ${memory || "Пока нет сохранённых фактов."}
                 ? limitMemory(parsed.memory)
                 : memory
           });
-
         } catch (error) {
           reject(error);
         }
@@ -265,7 +257,6 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, {
       "Content-Type": "text/plain; charset=utf-8"
     });
-
     res.end("Арчи работает");
     return;
   }
@@ -290,11 +281,7 @@ const server = http.createServer((req, res) => {
     try {
       data = JSON.parse(body);
     } catch {
-      sendYandex(
-        res,
-        "Не удалось прочитать запрос.",
-        "1.0"
-      );
+      sendYandex(res, "Не удалось прочитать запрос.", "1.0");
       return;
     }
 
@@ -341,9 +328,7 @@ const server = http.createServer((req, res) => {
       );
 
       if (!data.session?.new) {
-        history = cleanHistory(
-          data.state?.session?.history
-        );
+        history = cleanHistory(data.state?.session?.history);
       }
 
       history.push({
@@ -355,7 +340,6 @@ const server = http.createServer((req, res) => {
 
       console.log("Processing request for user:", userId);
 
-      // Получаем настоящий ответ в рамках этого же запроса Яндекса.
       const result = await askOpenAI(history, memory);
 
       const updatedHistory = [
@@ -374,7 +358,6 @@ const server = http.createServer((req, res) => {
         result.memory
       );
 
-      // Сохраняем память после отправки ответа.
       saveMemory(userId, result.memory).catch(error => {
         console.error("Memory save error:", error.message);
       });
@@ -407,10 +390,7 @@ const server = http.createServer((req, res) => {
 
 initDatabase()
   .catch(error => {
-    console.error(
-      "Database initialization error:",
-      error.message
-    );
+    console.error("Database initialization error:", error.message);
   })
   .finally(() => {
     server.listen(PORT, "0.0.0.0", () => {
