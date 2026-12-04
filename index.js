@@ -10,22 +10,25 @@ const MODEL = "gpt-6-luna";
 
 const OPENAI_TIMEOUT_MS = 3500;
 const MAX_MEMORY_BYTES = 800;
-const MAX_HISTORY_MESSAGES = 10;
+const MAX_HISTORY_MESSAGES = 4;
 
 const pool = new Pool({
   connectionString: DATABASE_URL,
   ssl: DATABASE_URL ? { rejectUnauthorized: false } : undefined,
   max: 3,
-  connectionTimeoutMillis: 1500
+  connectionTimeoutMillis: 1000
 });
+
+function logTime(label, started) {
+  console.log(`${label}: ${Date.now() - started} ms`);
+}
 
 function limitMemory(value) {
   if (typeof value !== "string") return "";
+
   const chars = Array.from(value.trim());
 
-  while (
-    Buffer.byteLength(chars.join(""), "utf8") > MAX_MEMORY_BYTES
-  ) {
+  while (Buffer.byteLength(chars.join(""), "utf8") > MAX_MEMORY_BYTES) {
     chars.pop();
   }
 
@@ -54,7 +57,7 @@ function cleanHistory(value) {
     .slice(-MAX_HISTORY_MESSAGES)
     .map(item => ({
       role: item.role,
-      content: item.content.slice(0, 4000)
+      content: item.content.slice(0, 1500)
     }));
 }
 
@@ -104,25 +107,26 @@ async function initDatabase() {
 }
 
 async function loadMemory(userId, fallback) {
-  const result = await pool.query(
-    "SELECT memory FROM archi_memory WHERE user_id = $1",
-    [userId]
-  );
+  const started = Date.now();
 
-  if (result.rows.length) {
-    return limitMemory(result.rows[0].memory);
+  try {
+    const result = await pool.query(
+      "SELECT memory FROM archi_memory WHERE user_id = $1",
+      [userId]
+    );
+
+    logTime("PostgreSQL load", started);
+
+    if (result.rows.length) {
+      return limitMemory(result.rows[0].memory);
+    }
+
+    return limitMemory(fallback);
+  } catch (error) {
+    logTime("PostgreSQL load failed", started);
+    console.error("Memory load error:", error.message);
+    return limitMemory(fallback);
   }
-
-  const memory = limitMemory(fallback);
-
-  await pool.query(
-    `INSERT INTO archi_memory (user_id, memory)
-     VALUES ($1, $2)
-     ON CONFLICT (user_id) DO NOTHING`,
-    [userId, memory]
-  );
-
-  return memory;
 }
 
 async function saveMemory(userId, memory) {
@@ -137,30 +141,26 @@ async function saveMemory(userId, memory) {
 
 function askOpenAI(history, memory) {
   return new Promise((resolve, reject) => {
+    const started = Date.now();
+
     const instructions = `
-Ты — Арчи, дружелюбный голосовой помощник Саши.
-Общайся естественно, тепло и кратко на русском языке.
-Отвечай на текущий вопрос сразу. Не проси Сашу повторять вопрос.
-Если вопрос сложный, дай полезный краткий ответ, а не обещание подумать позже.
+Ты — Арчи, дружелюбный помощник Саши.
+Отвечай кратко, естественно и по-русски.
+Всегда отвечай на последний вопрос с учётом истории разговора.
+Не проси повторять вопрос.
 Не выдумывай факты.
 
-ДОЛГОВРЕМЕННАЯ ПАМЯТЬ:
+ПАМЯТЬ:
 ${memory || "Пока нет сохранённых фактов."}
 
-Используй память в ответах.
+Обновляй память только важными фактами, которые явно сообщил Саша.
+Учитывай просьбы исправить или забыть факты.
+Не сохраняй пароли и секреты.
+Максимум памяти — 800 байт UTF-8.
 
-ОБНОВЛЕНИЕ ПАМЯТИ:
-- Сохраняй важные факты, явно сообщённые Сашей.
-- Не записывай догадки.
-- Исправляй старые факты, если Саша их уточняет.
-- Удаляй конкретный факт по просьбе забыть его.
-- При просьбе забыть всё верни пустую строку memory.
-- Не сохраняй пароли, API-ключи и секреты.
-- Максимум 800 байт UTF-8.
-
-Верни только JSON с двумя строковыми полями:
+Верни только json с двумя строковыми полями:
 {
-  "reply": "Краткий ответ Саше",
+  "reply": "Ответ Саше",
   "memory": "Обновлённая память"
 }
 
@@ -176,7 +176,7 @@ ${memory || "Пока нет сохранённых фактов."}
       input: [
         {
           role: "developer",
-          content: "Return valid json with two string fields: reply and memory."
+          content: "Return valid json with string fields reply and memory."
         },
         ...history
       ],
@@ -185,7 +185,7 @@ ${memory || "Пока нет сохранённых фактов."}
           type: "json_object"
         }
       },
-      max_output_tokens: 220
+      max_output_tokens: 160
     });
 
     const req = https.request({
@@ -205,13 +205,15 @@ ${memory || "Пока нет сохранённых фактов."}
       });
 
       apiRes.on("end", () => {
+        logTime("OpenAI total", started);
+
         try {
           const json = JSON.parse(result);
 
           if (apiRes.statusCode < 200 || apiRes.statusCode >= 300) {
             reject(new Error(
               json.error?.message ||
-              `OpenAI API вернул HTTP ${apiRes.statusCode}`
+              `OpenAI API HTTP ${apiRes.statusCode}`
             ));
             return;
           }
@@ -242,7 +244,10 @@ ${memory || "Пока нет сохранённых фактов."}
       });
     });
 
-    req.on("error", reject);
+    req.on("error", error => {
+      logTime("OpenAI failed", started);
+      reject(error);
+    });
 
     req.setTimeout(OPENAI_TIMEOUT_MS, () => {
       req.destroy(
@@ -279,6 +284,8 @@ const server = http.createServer((req, res) => {
   req.on("end", async () => {
     if (tooLarge) return;
 
+    const requestStarted = Date.now();
+
     let data;
 
     try {
@@ -304,7 +311,7 @@ const server = http.createServer((req, res) => {
     if (!userId) {
       sendYandex(
         res,
-        "Не удалось определить пользователя. Попробуй ещё раз.",
+        "Не удалось определить пользователя.",
         version
       );
       return;
@@ -325,10 +332,13 @@ const server = http.createServer((req, res) => {
     let history = [];
 
     try {
-      memory = await loadMemory(
-        userId,
-        data.state?.user?.memory || ""
-      );
+      const stateMemory = limitMemory(data.state?.user?.memory || "");
+
+      if (stateMemory) {
+        memory = stateMemory;
+      } else {
+        memory = await loadMemory(userId, "");
+      }
 
       if (!data.session?.new) {
         history = cleanHistory(data.state?.session?.history);
@@ -341,7 +351,7 @@ const server = http.createServer((req, res) => {
 
       history = history.slice(-MAX_HISTORY_MESSAGES);
 
-      console.log("Processing request for user:", userId);
+      console.log("Processing request:", command);
 
       const result = await askOpenAI(history, memory);
 
@@ -361,14 +371,17 @@ const server = http.createServer((req, res) => {
         result.memory
       );
 
+      logTime("Full request", requestStarted);
+
       saveMemory(userId, result.memory).catch(error => {
         console.error("Memory save error:", error.message);
       });
 
-      console.log("Response sent for user:", userId);
+      console.log("Response sent successfully.");
 
     } catch (error) {
       console.error("Request error:", error.message);
+      logTime("Full request failed", requestStarted);
 
       const message = error.message.includes("Тайм-аут")
         ? "Саша, ответ не успел подготовиться. Попробуй задать вопрос ещё раз."
