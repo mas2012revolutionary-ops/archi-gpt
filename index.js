@@ -1,45 +1,44 @@
 
 const http = require("http");
 const https = require("https");
+const { Pool } = require("pg");
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.OPENAI_API_KEY;
+const DATABASE_URL = process.env.DATABASE_URL;
 const MODEL = "gpt-6.2-sol";
-
-// Максимальный размер долговременной памяти — 800 байт.
 const MAX_MEMORY_BYTES = 800;
 
-function getCommand(data) {
-  if (!data) return "";
-
-  if (data.request) {
-    return (
-      data.request.command ||
-      data.request.original_utterance ||
-      ""
-    ).trim();
-  }
-
-  return (
-    data.command ||
-    data.original_utterance ||
-    ""
-  ).trim();
-}
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+  max: 3,
+  connectionTimeoutMillis: 2500
+});
 
 function limitMemory(value) {
   if (typeof value !== "string") return "";
 
-  let result = value.trim();
+  let chars = Array.from(value.trim());
 
   while (
-    Buffer.byteLength(result, "utf8") >
+    Buffer.byteLength(chars.join(""), "utf8") >
     MAX_MEMORY_BYTES
   ) {
-    result = result.slice(0, -1);
+    chars.pop();
   }
 
-  return result;
+  return chars.join("");
+}
+
+function getCommand(data) {
+  return (
+    data.request?.command ||
+    data.request?.original_utterance ||
+    data.command ||
+    data.original_utterance ||
+    ""
+  ).trim();
 }
 
 function getOutputText(json) {
@@ -51,72 +50,127 @@ function getOutputText(json) {
     .join("\n");
 }
 
-function askOpenAI(messages, memory) {
-  return new Promise((resolve, reject) => {
-    const instructions = `
-Тебя зовут Арчи. Ты дружелюбный, умный и внимательный
-голосовой помощник.
+function sendYandex(
+  res,
+  text,
+  version,
+  history = [],
+  memory = ""
+) {
+  if (res.writableEnded) return;
 
-Общайся на русском языке естественно, тепло и кратко.
-Пользователя зовут Саша. Не выдумывай факты.
+  const response = {
+    response: {
+      text,
+      end_session: false
+    },
+    session_state: {
+      history
+    },
+    version: version || "1.0",
+    user_state_update: {
+      memory: limitMemory(memory)
+    }
+  };
 
-Если пользователь задаёт математический вопрос,
-внимательно учитывай указанную операцию и проверяй результат.
+  res.writeHead(200, {
+    "Content-Type": "application/json; charset=utf-8"
+  });
 
-ДОЛГОВРЕМЕННАЯ ПАМЯТЬ О САШЕ:
-${memory || "Пока нет сохранённых фактов."}
-
-Используй эту память, чтобы учитывать сведения,
-которые Саша сообщал в предыдущих сессиях.
-
-ОБНОВЛЕНИЕ ПАМЯТИ:
-- Сохраняй только важные факты, которые пользователь
-  явно сообщил о себе или попросил запомнить.
-- Не записывай догадки и предположения.
-- Сохраняй полезные предпочтения и устойчивые сведения.
-- Если пользователь исправляет ранее сохранённый факт,
-  замени старый факт новым.
-- Если пользователь просит забыть конкретный факт,
-  удали его из памяти.
-- Если пользователь просит забыть всё,
-  верни пустую строку в поле memory.
-- Не сохраняй пароли, ключи API и другие секреты.
-- Делай память краткой, не более 800 байт в UTF-8.
-
-ФОРМАТ ОТВЕТА:
-Верни только корректный JSON-объект с двумя строковыми полями:
-{
-  "reply": "Текст ответа пользователю",
-  "memory": "Обновлённая долговременная память"
+  res.end(JSON.stringify(response));
 }
 
-В поле reply помести обычный ответ Саше.
-В поле memory помести обновлённые факты.
+async function initDatabase() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS archi_memory (
+      user_id TEXT PRIMARY KEY,
+      memory TEXT NOT NULL DEFAULT '',
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS archi_tasks (
+      user_id TEXT PRIMARY KEY,
+      status TEXT NOT NULL,
+      reply TEXT NOT NULL DEFAULT '',
+      history JSONB NOT NULL DEFAULT '[]'::jsonb,
+      memory TEXT NOT NULL DEFAULT '',
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )
+  `);
+
+  console.log("PostgreSQL connected. Tables ready.");
+}
+
+async function loadMemory(userId, fallback) {
+  const result = await pool.query(
+    "SELECT memory FROM archi_memory WHERE user_id = $1",
+    [userId]
+  );
+
+  if (result.rows.length) {
+    return result.rows[0].memory;
+  }
+
+  const memory = limitMemory(fallback);
+
+  await pool.query(
+    `INSERT INTO archi_memory (user_id, memory)
+     VALUES ($1, $2)
+     ON CONFLICT (user_id) DO NOTHING`,
+    [userId, memory]
+  );
+
+  return memory;
+}
+
+function askOpenAI(history, memory) {
+  return new Promise((resolve, reject) => {
+    const instructions = `
+Ты — Арчи, дружелюбный голосовой помощник Саши.
+Общайся естественно, тепло и кратко на русском языке.
+Не выдумывай факты.
+
+ДОЛГОВРЕМЕННАЯ ПАМЯТЬ:
+${memory || "Пока нет сохранённых фактов."}
+
+Используй память в ответах.
+
+ОБНОВЛЕНИЕ ПАМЯТИ:
+- Сохраняй важные факты, явно сообщённые Сашей.
+- Не записывай догадки.
+- Исправляй старые факты, если Саша их уточняет.
+- Удаляй конкретный факт по просьбе забыть его.
+- При просьбе забыть всё верни пустую строку memory.
+- Не сохраняй пароли, API-ключи и секреты.
+- Максимум 800 байт UTF-8.
+
+Верни только JSON с двумя строковыми полями:
+{
+  "reply": "Ответ Саше",
+  "memory": "Обновлённая память"
+}
+
 Если новых фактов нет, сохрани прежнюю память.
-Не добавляй текст за пределами JSON.
 `;
 
     const body = JSON.stringify({
       model: MODEL,
-      instructions: instructions,
-
-      // Важно: слово JSON присутствует в input.
-      // Это необходимо для режима json_object.
+      instructions,
       input: [
         {
           role: "developer",
           content: "Верни ответ строго в формате JSON."
         },
-        ...messages
+        ...history
       ],
-
       text: {
         format: {
           type: "json_object"
         }
       },
-
-      max_output_tokens: 450
+      max_output_tokens: 300
     });
 
     const req = https.request({
@@ -139,45 +193,24 @@ ${memory || "Пока нет сохранённых фактов."}
         try {
           const json = JSON.parse(result);
 
-          if (
-            res.statusCode < 200 ||
-            res.statusCode >= 300
-          ) {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
             reject(new Error(
-              json.error?.message ||
-              "Ошибка OpenAI API"
+              json.error?.message || "Ошибка OpenAI API"
             ));
             return;
           }
 
-          const outputText = getOutputText(json);
-
-          let parsed;
-
-          try {
-            parsed = JSON.parse(outputText);
-          } catch (error) {
-            reject(new Error(
-              "Не удалось прочитать JSON-ответ Арчи"
-            ));
-            return;
-          }
-
-          const reply =
-            typeof parsed.reply === "string"
-              ? parsed.reply
-              : "Саша, не получилось сформировать ответ.";
-
-          const updatedMemory =
-            typeof parsed.memory === "string"
-              ? limitMemory(parsed.memory)
-              : memory;
+          const output = getOutputText(json);
+          const parsed = JSON.parse(output);
 
           resolve({
-            reply: reply,
-            memory: updatedMemory
+            reply: typeof parsed.reply === "string"
+              ? parsed.reply
+              : "Саша, не удалось сформировать ответ.",
+            memory: typeof parsed.memory === "string"
+              ? limitMemory(parsed.memory)
+              : memory
           });
-
         } catch (error) {
           reject(error);
         }
@@ -186,10 +219,8 @@ ${memory || "Пока нет сохранённых фактов."}
 
     req.on("error", reject);
 
-    req.setTimeout(25000, () => {
-      req.destroy(
-        new Error("Превышено время ожидания OpenAI")
-      );
+    req.setTimeout(20000, () => {
+      req.destroy(new Error("Тайм-аут OpenAI"));
     });
 
     req.write(body);
@@ -197,41 +228,63 @@ ${memory || "Пока нет сохранённых фактов."}
   });
 }
 
-function sendYandex(
-  res,
-  text,
-  version,
-  history,
-  memory,
-  userAuthorized
-) {
-  if (res.writableEnded) return;
+async function processTask(userId, history, memory) {
+  try {
+    console.log("Processing task for user:", userId);
 
-  const response = {
-    response: {
-      text: text,
-      end_session: false
-    },
+    const result = await askOpenAI(history, memory);
 
-    session_state: {
-      history: history
-    },
+    const updatedHistory = [
+      ...history,
+      {
+        role: "assistant",
+        content: result.reply
+      }
+    ].slice(-10);
 
-    version: version || "1.0"
-  };
+    await pool.query(
+      `INSERT INTO archi_memory (user_id, memory, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (user_id)
+       DO UPDATE SET memory = $2, updated_at = NOW()`,
+      [userId, result.memory]
+    );
 
-  // Сохраняем память для авторизованного пользователя.
-  if (userAuthorized) {
-    response.user_state_update = {
-      memory: limitMemory(memory)
-    };
+    await pool.query(
+      `UPDATE archi_tasks
+       SET status = 'completed',
+           reply = $2,
+           history = $3::jsonb,
+           memory = $4,
+           updated_at = NOW()
+       WHERE user_id = $1`,
+      [
+        userId,
+        result.reply,
+        JSON.stringify(updatedHistory),
+        result.memory
+      ]
+    );
+
+    console.log("Task completed for user:", userId);
+
+  } catch (error) {
+    console.error("Task error:", error.message);
+
+    await pool.query(
+      `UPDATE archi_tasks
+       SET status = 'completed',
+           reply = $2,
+           updated_at = NOW()
+       WHERE user_id = $1`,
+      [
+        userId,
+        "Саша, произошла ошибка при обработке. Попробуй задать вопрос ещё раз."
+      ]
+    ).catch(err => {
+      console.error("Database update error:", err.message);
+    });
   }
-
-  res.writeHead(200, {
-    "Content-Type": "application/json; charset=utf-8"
-  });
-
-  res.end(JSON.stringify(response));
 }
 
 const server = http.createServer((req, res) => {
@@ -239,7 +292,6 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, {
       "Content-Type": "text/plain; charset=utf-8"
     });
-
     res.end("Арчи работает");
     return;
   }
@@ -249,7 +301,7 @@ const server = http.createServer((req, res) => {
   req.on("data", chunk => {
     body += chunk;
 
-    if (body.length > 100000) {
+    if (Buffer.byteLength(body) > 100000) {
       req.destroy();
     }
   });
@@ -259,114 +311,147 @@ const server = http.createServer((req, res) => {
 
     try {
       data = JSON.parse(body);
-    } catch (error) {
-      sendYandex(
-        res,
-        "Не удалось прочитать запрос.",
-        "1.0",
-        [],
-        "",
-        false
-      );
+    } catch {
+      sendYandex(res, "Не удалось прочитать запрос.", "1.0");
       return;
     }
 
     const version = data.version || "1.0";
     const command = getCommand(data);
+    const userId = data.session?.user?.user_id;
 
-    // Проверяем наличие авторизованного пользователя.
-    const userAuthorized = Boolean(
-      data.session?.user?.user_id
-    );
-
-    // Загружаем долговременную память.
-    const savedMemory = data.state?.user?.memory;
-    let memory = limitMemory(savedMemory || "");
-
-    if (!API_KEY) {
+    if (!API_KEY || !DATABASE_URL) {
       sendYandex(
         res,
-        "Арчи пока не подключён к API.",
-        version,
-        [],
-        memory,
-        userAuthorized
+        "Арчи пока не настроен. Проверь переменные окружения.",
+        version
       );
       return;
     }
 
-    if (!command) {
+    if (!userId) {
       sendYandex(
         res,
-        "Привет, Саша! Я Арчи. Чем могу помочь?",
-        version,
-        [],
-        memory,
-        userAuthorized
+        "Не удалось определить пользователя. Попробуй ещё раз.",
+        version
       );
       return;
     }
-
-    // Загружаем историю текущей сессии.
-    let history = [];
-
-    if (!data.session?.new) {
-      const saved = data.state?.session?.history;
-
-      if (Array.isArray(saved)) {
-        history = saved;
-      }
-    }
-
-    history.push({
-      role: "user",
-      content: command
-    });
-
-    history = history.slice(-10);
 
     try {
-      const result = await askOpenAI(history, memory);
+      const memory = await loadMemory(
+        userId,
+        data.state?.user?.memory || ""
+      );
 
-      const answer = result.reply;
-      memory = result.memory;
+      const pending = await pool.query(
+        "SELECT * FROM archi_tasks WHERE user_id = $1",
+        [userId]
+      );
+
+      if (pending.rows.length) {
+        const task = pending.rows[0];
+
+        if (task.status === "completed") {
+          await pool.query(
+            "DELETE FROM archi_tasks WHERE user_id = $1",
+            [userId]
+          );
+
+          sendYandex(
+            res,
+            task.reply,
+            version,
+            task.history || [],
+            task.memory || memory
+          );
+          return;
+        }
+
+        const age = Date.now() - new Date(task.updated_at).getTime();
+
+        if (age > 90000) {
+          await pool.query(
+            "DELETE FROM archi_tasks WHERE user_id = $1",
+            [userId]
+          );
+        } else {
+          sendYandex(
+            res,
+            "Саша, я ещё обрабатываю предыдущий вопрос. Обратись ко мне чуть позже.",
+            version,
+            data.state?.session?.history || [],
+            memory
+          );
+          return;
+        }
+      }
+
+      if (!command) {
+        sendYandex(
+          res,
+          "Привет, Саша! Я Арчи. Чем могу помочь?",
+          version,
+          [],
+          memory
+        );
+        return;
+      }
+
+      let history = [];
+
+      if (!data.session?.new) {
+        const saved = data.state?.session?.history;
+
+        if (Array.isArray(saved)) {
+          history = saved;
+        }
+      }
 
       history.push({
-        role: "assistant",
-        content: answer
+        role: "user",
+        content: command
       });
 
       history = history.slice(-10);
 
+      await pool.query(
+        `INSERT INTO archi_tasks
+         (user_id, status, history, memory, updated_at)
+         VALUES ($1, 'running', $2::jsonb, $3, NOW())`,
+        [userId, JSON.stringify(history), memory]
+      );
+
       sendYandex(
         res,
-        answer,
+        "Саша, я принял вопрос и думаю над ответом. Обратись ко мне ещё раз через несколько секунд.",
         version,
         history,
-        memory,
-        userAuthorized
+        memory
       );
+
+      setImmediate(() => {
+        processTask(userId, history, memory);
+      });
 
     } catch (error) {
-      console.error(
-        "OpenAI error:",
-        error.message
-      );
+      console.error("Request error:", error.message);
 
       sendYandex(
         res,
-        "Саша, сейчас у меня не получается связаться с мозгом. Попробуй немного позже.",
-        version,
-        history,
-        memory,
-        userAuthorized
+        "Саша, сейчас возникла техническая проблема. Попробуй немного позже.",
+        version
       );
     }
   });
 });
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(
-    `Арчи запущен на порту ${PORT}`
-  );
-});
+initDatabase()
+  .catch(error => {
+    console.error("Database initialization error:", error.message);
+  })
+  .finally(() => {
+    server.listen(PORT, "0.0.0.0", () => {
+      console.log("Арчи запущен на порту", PORT);
+    });
+  });
