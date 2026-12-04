@@ -1,7 +1,8 @@
+
 {
   "name": "archi-gpt",
   "version": "1.0.0",
-  "description": "Голосовой помощник Арчи",
+  "description": "Голосовой помощник Арчи для Яндекс Диалогов",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
